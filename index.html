@@ -312,7 +312,7 @@ textarea{min-height:220px;font-family:ui-monospace,Consolas,monospace;font-size:
   <div id="syOff" hidden>
     <div class="row"><button class="btn primary" id="syNew">Turn on sync</button></div>
     <label style="margin-top:18px">Already syncing on another device?</label>
-    <div class="hint" style="margin:0 0 8px">Open Sync devices there, press Pair another device, and type its six digits here. That device sends its library to this one.</div>
+    <div class="hint" style="margin:0 0 8px">Open Sync devices there, press Pair another device, and type its six digits here. Then you choose which library to keep.</div>
     <div class="row"><input class="field" id="syPin" inputmode="numeric" maxlength="7" placeholder="123 456" autocomplete="off" style="width:140px;font-size:19px;letter-spacing:.14em"><button class="btn" id="syPinGo">Pair</button></div>
     <details class="adv"><summary>Use a recovery key instead</summary>
       <div class="row" style="margin-top:8px"><input class="field" id="syIn" placeholder="ABCDE-FGHJK-LMNPQ-RSTUV" autocomplete="off" spellcheck="false" style="flex:1;min-width:190px;letter-spacing:.06em"><button class="btn" id="syUse">Use key</button></div>
@@ -321,7 +321,7 @@ textarea{min-height:220px;font-family:ui-monospace,Consolas,monospace;font-size:
   <div id="syOn" hidden>
     <div class="row"><button class="btn primary" id="syGo">Sync now</button><button class="btn" id="syPair">Pair another device</button><span class="spacer"></span><button class="btn" id="syOut">Stop syncing here</button></div>
     <div id="syPinBox" hidden>
-      <div class="hint" style="margin:14px 0 0">Type these six digits on the other device. They work once. This device sends its library to that one.</div>
+      <div class="hint" style="margin:14px 0 0">Type these six digits on the other device. They work once.</div>
       <div class="sy-code" id="syPinShow"></div>
       <div class="hint" id="syPinLeft" style="text-align:center"></div>
     </div>
@@ -333,6 +333,18 @@ textarea{min-height:220px;font-family:ui-monospace,Consolas,monospace;font-size:
   </div>
   <div class="row" style="margin-top:12px;align-items:center"><div id="syStatus" class="hint" style="flex:1;margin:0"></div><button class="btn" id="syStop" hidden>Stop</button></div>
   <div class="row" style="margin-top:16px"><span class="spacer"></span><button class="btn" id="syClose">Close</button></div>
+</dialog>
+
+<dialog id="keepDlg">
+  <h3>Which library do you keep?</h3>
+  <div class="hint" id="keepNote" style="margin:0 0 14px"></div>
+  <div style="display:flex;flex-direction:column;gap:10px">
+    <button class="btn primary" id="keepBoth" style="text-align:left">Keep both<br><span class="hint" style="margin:0;color:inherit;opacity:.8">All card sets from the two devices go to both devices.</span></button>
+    <button class="btn" id="keepTheirs" style="text-align:left">Keep the other device's library<br><span class="hint" style="margin:0">The card sets that only this device has are removed from this device.</span></button>
+    <button class="btn" id="keepMine" style="text-align:left">Keep this device's library<br><span class="hint" style="margin:0">The card sets that only the other device has are removed from the other device.</span></button>
+  </div>
+  <div class="hint" style="margin:12px 0 0">Before a card set is removed, this device saves it to a backup file. You can bring it back with Import file.</div>
+  <div class="row" style="margin-top:16px"><span class="spacer"></span><button class="btn" id="keepCancel">Cancel</button></div>
 </dialog>
 
 <dialog id="secDlg">
@@ -3252,6 +3264,14 @@ function restoreInputs(job, why) {
   releaseSources(job);
 }
 
+// The names of the files the person uploaded, without the extension. Pictures
+// taken out of a Word file have no extension and are not counted.
+function sourceTitle(orig) {
+  const names = ((orig && orig.files) || []).map(f => String(f.name || '')).filter(n => /\.[A-Za-z0-9]{1,6}$/.test(n))
+    .map(n => n.replace(/\.[A-Za-z0-9]{1,6}$/, '').trim()).filter(Boolean);
+  return [...new Set(names)].join(', ');
+}
+
 async function run(job) {
   job.status = 'run'; job.error = null; job.t0 = Date.now(); job.stage = 'Starting...'; job.cancelled = false; job.abort = new AbortController(); renderAll();
   const setStage = (s, inf) => { job.stage = s; if (inf) job.ph = inf; refreshJobText(job); };
@@ -3285,8 +3305,12 @@ async function run(job) {
       warn = (warn ? warn + '; ' : '') + 'Diagram(s) missing: ' + miss.join(', ');
       note = 'LẦN TRƯỚC BẠN ĐÃ BỎ SÓT các sơ đồ: ' + miss.join(', ') + '. Hãy tạo lại toàn bộ bộ card và PHẢI đặt đủ <div data-graph-ref="..."></div> cho mọi sơ đồ.';
     }
+    // A deck made from uploaded files carries the files' own names, word for
+    // word; the model's title is used only when there is no file.
+    const srcName = sourceTitle(job.orig || job.snapshot);
     let title;
     if (deck) {
+      if (srcName) deck.title = srcName;
       title = deck.title || 'New card set';
       const lost = await repairGraphs(deck, job.snapshot, dgs, setStage, job.abort.signal);
       if (lost.length) warn = (warn ? warn + '; ' : '') + lost.length + ' diagram(s) could not be read: ' + lost.join(', ');
@@ -3295,7 +3319,7 @@ async function run(job) {
       html = injectGraphs(html, Object.assign({}, deck.graphs, dgs));
     } else {
       const tm = html.match(/<title>([^<]*)<\/title>/i);
-      title = (tm && tm[1].trim()) || 'New card set';
+      title = srcName || (tm && tm[1].trim()) || 'New card set';
       html = injectGraphs(html, dgs);
     }
     html = applyCardPalette(html, job.snapshot.cardPal);
@@ -3764,11 +3788,7 @@ let syncAbort = null, syncPaused = false;
 const STOPPED = 'stopped';
 const halt = sig => { if (sig.aborted) throw new Error(STOPPED); };
 
-// opt.receiveOnly: take what the vault has and send nothing back. A device that
-// joins with a pairing code or a recovery key does this, so the device that gave
-// the code is the one whose library goes across.
-async function syncNow(quiet, opt) {
-  opt = opt || {};
+async function syncNow(quiet) {
   if (syncing || !synced()) return;
   if (quiet && syncPaused) return;
   syncPaused = false;
@@ -3779,7 +3799,6 @@ async function syncNow(quiet, opt) {
   const failed = [];                                // one bad deck must not hold back the rest
   const nameOf = e => '"' + (e.title || e.name || 'untitled') + '"';
   const sent = JSON.parse(store.get('syncSent', '{}')), big = JSON.parse(store.get('syncBig', '{}'));
-  const joined = +store.get('syncJoined', '0') || 0;
   try {
     await ensureKey();
     const remote = new Map((await api('/' + vaultId + '?meta=1', { signal: sig })).records.map(r => [r.record, r.updatedAt]));
@@ -3820,7 +3839,7 @@ async function syncNow(quiet, opt) {
       const ent = recOf(t.kind, t.eid);
       if (!remote.has(tombRec(t.kind, t.eid)) || (remote.has(ent) && remote.get(ent) <= t.deleted)) gone.push(t);
     }
-    if (!opt.receiveOnly) for (let i = 0; i < gone.length; i++) {
+    for (let i = 0; i < gone.length; i++) {
       halt(sig);
       const t = gone[i], rec = tombRec(t.kind, t.eid), ent = recOf(t.kind, t.eid);
       syncStage = 'Removing what you deleted here from your other devices ' + (i + 1) + '/' + gone.length + '...'; renderSync();
@@ -3858,15 +3877,13 @@ async function syncNow(quiet, opt) {
     // 4. push what is newer here. The vault's list runs up to a minute behind,
     // so something sent in the last few minutes is not sent again just because
     // the list does not show it yet; and a deck the vault refused as too large
-    // waits until it changes rather than going up again on every sync. What this
-    // device had before it joined the vault stays here until it is changed.
+    // waits until it changes rather than going up again on every sync.
     for (const k of Object.keys(sent)) if (Date.now() - sent[k][1] > 10 * 60000) delete sent[k];
-    const mine = opt.receiveOnly ? [] : [...folders.map(x => ['folder', x]), ...items.map(x => ['item', x])]
+    const mine = [...folders.map(x => ['folder', x]), ...items.map(x => ['item', x])]
       .filter(([k, e]) => {
         const rec = recOf(k, e.id);
         const t = tombs.get(k + ':' + e.id);
         if ((t && stamp(e) <= t.deleted) || (remote.has(rec) && stamp(e) <= remote.get(rec))) return false;
-        if (joined && !remote.has(rec) && stamp(e) <= joined) return false;
         if (big[rec] === stamp(e)) { failed.push(nameOf(e) + ' is too large to sync'); return false; }
         return !(sent[rec] && sent[rec][0] === stamp(e));
       });
@@ -4002,9 +4019,9 @@ let pairAbort = null;
 // Each device only sees what the other sent once the vault's list catches up,
 // which takes up to a minute, so a fresh pair syncs again a little later.
 let followTimers = [];
-function followUp(opt) {
+function followUp() {
   followTimers.forEach(clearTimeout);
-  followTimers = [30, 75, 150].map(sec => setTimeout(() => syncNow(true, opt), sec * 1000));
+  followTimers = [30, 75, 150].map(sec => setTimeout(() => syncNow(true), sec * 1000));
 }
 
 // ---- sync dialog
@@ -4023,20 +4040,88 @@ function renderSync() {
   if (dot) dot.className = 'sdot' + (syncing ? ' busy' : syncErr ? ' need' : on && !syncPaused ? ' on' : '');
 }
 
-// join: this device takes a vault another device already fills (a pairing code
-// or a recovery key). It only receives at first; what it had before stays here
-// and is not sent, and deletions it made before do not reach the vault.
+function saveBackup(fs, its, who) {
+  const data = { app: 'micro-cards', v: 1, exported: Date.now(), folders: fs, items: its };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+  a.download = 'micro-cards-backup-' + who + '-' + new Date().toISOString().slice(0, 10) + '.json';
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// Resolves to 'both', 'theirs', 'mine', or null when the person cancels.
+function askKeep(nMine, nTheirs) {
+  const plural = n => n + (n === 1 ? ' card set' : ' card sets');
+  $('keepNote').textContent = 'This device has ' + plural(nMine) + ' that the other device does not have. The other device has ' + plural(nTheirs) + ' that this device does not have.';
+  return new Promise(res => {
+    const done = v => { $('keepDlg').close(); res(v); };
+    $('keepBoth').onclick = () => done('both');
+    $('keepTheirs').onclick = () => done('theirs');
+    $('keepMine').onclick = () => done('mine');
+    $('keepCancel').onclick = () => done(null);
+    $('keepDlg').oncancel = e => { e.preventDefault(); done(null); };
+    $('keepDlg').showModal();
+  });
+}
+
+// join: this device joins a vault that another device fills already (a pairing
+// code or a recovery key). When each side has card sets the other does not have,
+// the person chooses which library to keep. Anything that is removed is first
+// saved to a backup file on this device.
 async function useCode(code, join) {
   const c = normCode(code);
   if (c.length < 16) { syncErr = 'That code looks too short. Paste the whole code.'; renderSync(); return; }
+  let dropTheirs = [];
+  if (join) {
+    syncErr = ''; syncStage = 'Checking the vault...'; syncing = true; renderSync();
+    try {
+      const vid = await vaultIdOf(c), key = await keyOf(c);
+      const recs = (await api('/' + vid + '?meta=1')).records.map(r => r.record);
+      const dead = new Set(recs.filter(r => r.startsWith('t_')).map(r => r.slice(2)));
+      const theirs = new Set(recs.filter(r => /^[if]_/.test(r) && !dead.has(r)));
+      items = await dbAll('items'); folders = await dbAll('folders');
+      const local = new Set([...items.map(x => recOf('item', x.id)), ...folders.map(x => recOf('folder', x.id))]);
+      const mineOnly = [...local].filter(r => !theirs.has(r)), theirsOnly = [...theirs].filter(r => !local.has(r));
+      const nMine = mineOnly.filter(r => r.startsWith('i_')).length, nTheirs = theirsOnly.filter(r => r.startsWith('i_')).length;
+      syncing = false; syncStage = ''; renderSync();
+      const choice = nMine && nTheirs ? await askKeep(nMine, nTheirs) : 'both';
+      if (!choice) { toast('Pairing cancelled. Nothing changed.'); return; }
+      for (const t of await dbAll('tomb')) await dbDel('tomb', t.id);   // old deletions belong to no vault
+      if (choice === 'theirs') {
+        const its = items.filter(x => mineOnly.includes(recOf('item', x.id))), fs = folders.filter(x => mineOnly.includes(recOf('folder', x.id)));
+        saveBackup(fs, its, 'this-device');
+        for (const x of its) await dbDel('items', x.id);
+        for (const x of fs) await dbDel('folders', x.id);
+        items = await dbAll('items'); folders = await dbAll('folders'); renderAll();
+      } else if (choice === 'mine') {
+        syncStage = 'Saving a backup of the other device\'s card sets...'; syncing = true; renderSync();
+        const its = [], fs = [];
+        for (const r of theirsOnly) {
+          const obj = await decJson(key, await getRec('/' + vid + '/' + r));
+          (r.startsWith('i_') ? its : fs).push(obj);
+        }
+        syncing = false; syncStage = ''; renderSync();
+        saveBackup(fs, its, 'other-device');
+        dropTheirs = theirsOnly;
+      }
+    } catch (e) {
+      syncing = false; syncStage = '';
+      syncErr = /operation-specific reason|decrypt/i.test(e.message || '') ? 'Could not decrypt the vault. The code does not match this vault.' : (e.message || String(e));
+      renderSync(); return;
+    }
+  }
   syncCode = c; syncKey = null; vaultId = ''; syncPaused = false;
   store.set('synccode', c); store.set('synclast', '0');
   store.set('syncSent', '{}'); store.set('syncBig', '{}');
-  store.set('syncJoined', join ? String(Date.now()) : '0');
-  if (join) for (const t of await dbAll('tomb')) await dbDel('tomb', t.id);
+  // Keep this device's library: the other device's card sets become deletions,
+  // so the vault and the other device remove them on their next sync.
+  const now = Date.now();
+  for (const r of dropTheirs) {
+    const kind = r.startsWith('i_') ? 'item' : 'folder', id = r.slice(2);
+    await dbPut('tomb', { id: kind + ':' + id, kind, eid: id, deleted: now, created: now });
+  }
   syncErr = ''; renderSync();
-  await syncNow(false, join ? { receiveOnly: true } : null);
-  if (join) followUp({ receiveOnly: true });
+  await syncNow();
+  if (join) followUp();
 }
 
 // ---------- Lock in ----------
