@@ -312,7 +312,7 @@ textarea{min-height:220px;font-family:ui-monospace,Consolas,monospace;font-size:
   <div id="syOff" hidden>
     <div class="row"><button class="btn primary" id="syNew">Turn on sync</button></div>
     <label style="margin-top:18px">Already syncing on another device?</label>
-    <div class="hint" style="margin:0 0 8px">Open Sync devices there, press Pair another device, and type its six digits here.</div>
+    <div class="hint" style="margin:0 0 8px">Open Sync devices there, press Pair another device, and type its six digits here. That device sends its library to this one.</div>
     <div class="row"><input class="field" id="syPin" inputmode="numeric" maxlength="7" placeholder="123 456" autocomplete="off" style="width:140px;font-size:19px;letter-spacing:.14em"><button class="btn" id="syPinGo">Pair</button></div>
     <details class="adv"><summary>Use a recovery key instead</summary>
       <div class="row" style="margin-top:8px"><input class="field" id="syIn" placeholder="ABCDE-FGHJK-LMNPQ-RSTUV" autocomplete="off" spellcheck="false" style="flex:1;min-width:190px;letter-spacing:.06em"><button class="btn" id="syUse">Use key</button></div>
@@ -321,7 +321,7 @@ textarea{min-height:220px;font-family:ui-monospace,Consolas,monospace;font-size:
   <div id="syOn" hidden>
     <div class="row"><button class="btn primary" id="syGo">Sync now</button><button class="btn" id="syPair">Pair another device</button><span class="spacer"></span><button class="btn" id="syOut">Stop syncing here</button></div>
     <div id="syPinBox" hidden>
-      <div class="hint" style="margin:14px 0 0">Type these six digits on the other device. They work once.</div>
+      <div class="hint" style="margin:14px 0 0">Type these six digits on the other device. They work once. This device sends its library to that one.</div>
       <div class="sy-code" id="syPinShow"></div>
       <div class="hint" id="syPinLeft" style="text-align:center"></div>
     </div>
@@ -331,7 +331,7 @@ textarea{min-height:220px;font-family:ui-monospace,Consolas,monospace;font-size:
       <div class="row" style="justify-content:center"><button class="btn" id="syCopy">Copy key</button></div>
     </details>
   </div>
-  <div id="syStatus" class="hint" style="margin-top:12px"></div>
+  <div class="row" style="margin-top:12px;align-items:center"><div id="syStatus" class="hint" style="flex:1;margin:0"></div><button class="btn" id="syStop" hidden>Stop</button></div>
   <div class="row" style="margin-top:16px"><span class="spacer"></span><button class="btn" id="syClose">Close</button></div>
 </dialog>
 
@@ -3575,10 +3575,10 @@ async function api(path, opt) {
 // Records travel raw, the stamp in a header, so the server only copies bytes:
 // a deck with pictures is several MB, more than it could parse in time. A
 // server that still wants JSON gets JSON.
-async function putRec(rec, updatedAt, enc) {
+async function putRec(rec, updatedAt, enc, signal) {
   const url = vaultApi() + '/' + vaultId + '/' + rec;
-  const r = await fetch(url, { method: 'PUT', headers: { 'content-type': 'text/plain', 'x-updated-at': String(updatedAt) }, body: enc });
-  if (r.status === 400) return api('/' + vaultId + '/' + rec, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ updatedAt, enc }) });
+  const r = await fetch(url, { method: 'PUT', headers: { 'content-type': 'text/plain', 'x-updated-at': String(updatedAt) }, body: enc, signal });
+  if (r.status === 400) return api('/' + vaultId + '/' + rec, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ updatedAt, enc }), signal });
   if (!r.ok) {
     let m = 'HTTP ' + r.status;
     try { m = (await r.json()).error || m; } catch (e) {}
@@ -3586,8 +3586,8 @@ async function putRec(rec, updatedAt, enc) {
     throw new Error(m);
   }
 }
-async function getRec(path) {
-  const r = await fetch(vaultApi() + path + '?raw=1');
+async function getRec(path, signal) {
+  const r = await fetch(vaultApi() + path + '?raw=1', { signal });
   if (r.status === 404) throw new Error('No such record.');
   if (!r.ok) throw new Error('HTTP ' + r.status);
   if (/json/i.test(r.headers.get('content-type') || '')) return (await r.json()).enc;   // an older server
@@ -3598,15 +3598,32 @@ const recOf = (kind, id) => (kind === 'item' ? 'i_' : 'f_') + id;
 const tombRec = (kind, id) => 't_' + (kind === 'item' ? 'i_' : 'f_') + id;
 const findEnt = (kind, id) => (kind === 'item' ? items : folders).find(x => x.id === id);
 
-async function syncNow(quiet) {
+// A sync can be stopped at any point: Stop cancels the request on the wire and
+// nothing after it is sent. Automatic syncs then wait until Sync now is pressed.
+let syncAbort = null, syncPaused = false;
+const STOPPED = 'stopped';
+const halt = sig => { if (sig.aborted) throw new Error(STOPPED); };
+
+// opt.receiveOnly: take what the vault has and send nothing back. A device that
+// joins with a pairing code or a recovery key does this, so the device that gave
+// the code is the one whose library goes across.
+async function syncNow(quiet, opt) {
+  opt = opt || {};
   if (syncing || !synced()) return;
-  syncing = true; syncErr = ''; syncStage = 'Checking...'; renderSync();
-  let pulled = 0, pushed = 0;
+  if (quiet && syncPaused) return;
+  syncPaused = false;
+  const ac = new AbortController(), sig = ac.signal;
+  syncAbort = ac;
+  syncing = true; syncErr = ''; syncStage = 'Checking the vault...'; renderSync();
+  let pulled = 0, pushed = 0, removed = 0;
   const failed = [];                                // one bad deck must not hold back the rest
   const nameOf = e => '"' + (e.title || e.name || 'untitled') + '"';
+  const sent = JSON.parse(store.get('syncSent', '{}')), big = JSON.parse(store.get('syncBig', '{}'));
+  const joined = +store.get('syncJoined', '0') || 0;
   try {
     await ensureKey();
-    const remote = new Map((await api('/' + vaultId + '?meta=1')).records.map(r => [r.record, r.updatedAt]));
+    const remote = new Map((await api('/' + vaultId + '?meta=1', { signal: sig })).records.map(r => [r.record, r.updatedAt]));
+    halt(sig);
     items = await dbAll('items'); folders = await dbAll('folders');
     const tombs = new Map((await dbAll('tomb')).map(t => [t.kind + ':' + t.eid, t]));
 
@@ -3614,6 +3631,7 @@ async function syncNow(quiet) {
     // or added after it was deleted elsewhere stays, and comes back there too.
     // 1. deletions that happened on another device
     for (const [rec, u] of remote) {
+      halt(sig);
       if (!rec.startsWith('t_')) continue;
       const kind = rec.startsWith('t_i_') ? 'item' : 'folder', id = rec.slice(4), key = kind + ':' + id;
       const e = findEnt(kind, id);
@@ -3633,17 +3651,22 @@ async function syncNow(quiet) {
       }
       if (!tombs.has(key)) { const t = { id: key, kind, eid: id, deleted: u, created: u }; await dbPut('tomb', t); tombs.set(key, t); }
     }
-    // 2. deletions made here
+    // 2. deletions made here: the other devices must remove those card sets and
+    // folders too, so the vault gets a note of each one.
+    const gone = [];
     for (const [key, t] of [...tombs]) {
       const back = findEnt(t.kind, t.eid);
       if (back && stamp(back) > t.deleted) { await dbDel('tomb', t.id); tombs.delete(key); continue; }   // it lives again
-      const rec = tombRec(t.kind, t.eid);
-      if (!remote.has(rec)) {
-        syncStage = 'Sending a deletion...'; renderSync();
-        await putRec(rec, t.deleted, await encJson(syncKey, { kind: t.kind, id: t.eid, deleted: t.deleted }));
-      }
       const ent = recOf(t.kind, t.eid);
-      if (remote.has(ent) && remote.get(ent) <= t.deleted) { await api('/' + vaultId + '/' + ent, { method: 'DELETE' }); remote.delete(ent); }
+      if (!remote.has(tombRec(t.kind, t.eid)) || (remote.has(ent) && remote.get(ent) <= t.deleted)) gone.push(t);
+    }
+    if (!opt.receiveOnly) for (let i = 0; i < gone.length; i++) {
+      halt(sig);
+      const t = gone[i], rec = tombRec(t.kind, t.eid), ent = recOf(t.kind, t.eid);
+      syncStage = 'Removing what you deleted here from your other devices ' + (i + 1) + '/' + gone.length + '...'; renderSync();
+      if (!remote.has(rec)) await putRec(rec, t.deleted, await encJson(syncKey, { kind: t.kind, id: t.eid, deleted: t.deleted }), sig);
+      if (remote.has(ent) && remote.get(ent) <= t.deleted) { await api('/' + vaultId + '/' + ent, { method: 'DELETE', signal: sig }); remote.delete(ent); }
+      removed++;
     }
     // 3. pull what is newer there
     const want = [];
@@ -3657,14 +3680,17 @@ async function syncNow(quiet) {
       if (!e || u > stamp(e)) want.push([kind, rec]);
     }
     for (let i = 0; i < want.length; i++) {
+      halt(sig);
       const [kind, rec] = want[i];
       syncStage = 'Receiving ' + (i + 1) + '/' + want.length + '...'; renderSync();
       let obj;
-      try { obj = await decJson(syncKey, await getRec('/' + vaultId + '/' + rec)); }
+      try { obj = await decJson(syncKey, await getRec('/' + vaultId + '/' + rec, sig)); }
       catch (e) {
+        halt(sig);
         if (/operation-specific reason|decrypt/i.test(e.message || '')) throw e;
         failed.push('a card set could not be received (' + (e.message || e) + ')'); continue;
       }
+      halt(sig);
       if (kind === 'item') { await dbPut('items', obj); items = items.filter(x => x.id !== obj.id).concat(obj); }
       else { await dbPut('folders', obj); folders = folders.filter(x => x.id !== obj.id).concat(obj); }
       pulled++;
@@ -3672,42 +3698,58 @@ async function syncNow(quiet) {
     // 4. push what is newer here. The vault's list runs up to a minute behind,
     // so something sent in the last few minutes is not sent again just because
     // the list does not show it yet; and a deck the vault refused as too large
-    // waits until it changes rather than going up again on every sync.
-    const sent = JSON.parse(store.get('syncSent', '{}')), big = JSON.parse(store.get('syncBig', '{}'));
+    // waits until it changes rather than going up again on every sync. What this
+    // device had before it joined the vault stays here until it is changed.
     for (const k of Object.keys(sent)) if (Date.now() - sent[k][1] > 10 * 60000) delete sent[k];
-    const mine = [...folders.map(x => ['folder', x]), ...items.map(x => ['item', x])]
+    const mine = opt.receiveOnly ? [] : [...folders.map(x => ['folder', x]), ...items.map(x => ['item', x])]
       .filter(([k, e]) => {
         const rec = recOf(k, e.id);
         const t = tombs.get(k + ':' + e.id);
         if ((t && stamp(e) <= t.deleted) || (remote.has(rec) && stamp(e) <= remote.get(rec))) return false;
+        if (joined && !remote.has(rec) && stamp(e) <= joined) return false;
         if (big[rec] === stamp(e)) { failed.push(nameOf(e) + ' is too large to sync'); return false; }
         return !(sent[rec] && sent[rec][0] === stamp(e));
       });
     for (let i = 0; i < mine.length; i++) {
+      halt(sig);
       const [kind, e] = mine[i], rec = recOf(kind, e.id);
       syncStage = 'Sending ' + (i + 1) + '/' + mine.length + '...'; renderSync();
-      try { await putRec(rec, stamp(e), await encJson(syncKey, e)); pushed++; sent[rec] = [stamp(e), Date.now()]; }
+      try { await putRec(rec, stamp(e), await encJson(syncKey, e), sig); pushed++; sent[rec] = [stamp(e), Date.now()]; }
       catch (err) {
+        halt(sig);
         if (/too large/i.test(err.message || '')) big[rec] = stamp(e);
         failed.push(nameOf(e) + ' could not be sent (' + (err.message || err) + ')');
       }
     }
-    store.set('syncSent', JSON.stringify(sent)); store.set('syncBig', JSON.stringify(big));
-    items = await dbAll('items'); folders = await dbAll('folders');
     store.set('synclast', String(Date.now()));
-    renderAll();
+    const sum = 'received ' + pulled + ', sent ' + pushed + (removed ? ', removed ' + removed : '');
     if (failed.length) {
       syncErr = failed.length + (failed.length > 1 ? ' card sets' : ' card set') + ' did not sync: ' + failed.slice(0, 3).join('; ') + (failed.length > 3 ? '; ...' : '') + '. The rest did.';
-      toast('Synced: received ' + pulled + ', sent ' + pushed + '. ' + failed.length + ' did not sync.');
-    } else if (!quiet || pulled || pushed) toast(pulled || pushed ? 'Synced: received ' + pulled + ', sent ' + pushed + '.' : 'Already up to date.');
+      toast('Synced: ' + sum + '. ' + failed.length + ' did not sync.');
+    } else if (!quiet || pulled || pushed || removed) toast(pulled || pushed || removed ? 'Synced: ' + sum + '.' : 'Already up to date.');
   } catch (e) {
-    syncErr = /operation-specific reason|decrypt/i.test(e.message || '') ? 'Could not decrypt the vault. The sync code does not match this vault.' : (e.message || String(e));
-    if (!quiet) toast(syncErr);
+    if (sig.aborted) { syncErr = ''; if (synced()) { syncPaused = true; toast('Sync stopped. Nothing more is sent.'); } }
+    else {
+      syncErr = /operation-specific reason|decrypt/i.test(e.message || '') ? 'Could not decrypt the vault. The sync code does not match this vault.' : (e.message || String(e));
+      if (!quiet) toast(syncErr);
+    }
   }
+  store.set('syncSent', JSON.stringify(sent)); store.set('syncBig', JSON.stringify(big));
+  try { items = await dbAll('items'); folders = await dbAll('folders'); renderAll(); } catch (e) {}
+  if (syncAbort === ac) syncAbort = null;
   syncing = false; syncStage = ''; renderSync();
 }
 
-function syncSoon() { if (!synced()) return; clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(true), 4000); }
+function syncSoon() { if (!synced() || syncPaused) return; clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(true), 4000); }
+
+// Stop: cancel the sync or pairing that is running and every sync that is
+// waiting to start.
+function stopSync() {
+  clearTimeout(syncTimer); syncTimer = null;
+  followTimers.forEach(clearTimeout); followTimers = [];
+  if (syncAbort) syncAbort.abort();
+  if (pairAbort) pairAbort.abort();
+}
 
 // ---- Pairing code: six digits that only carry the real key, briefly.
 // The key itself stays long; the short code opens a one-shot, 10-minute
@@ -3735,7 +3777,7 @@ async function pinKey(pin) {
 function pinTick() {
   const left = pinUntil - Date.now();
   if (left <= 0) { clearInterval(pinTimer); pinTimer = null; $('syPinBox').hidden = true; followUp(); return; }
-  if (Math.round(left / 1000) % 30 === 0) syncNow(true);   // pick up the new device as soon as it sends
+  if (Math.round(left / 1000) % 30 === 0) syncNow(true);   // keep the vault current while the code is open
   const m = Math.floor(left / 60000), sec = Math.floor((left % 60000) / 1000);
   $('syPinLeft').textContent = 'Expires in ' + m + ':' + String(sec).padStart(2, '0') + '.';
 }
@@ -3750,6 +3792,9 @@ async function makePin() {
     $('syPinShow').textContent = pin.slice(0, 3) + ' ' + pin.slice(3);
     $('syPinBox').hidden = false;
     pinUntil = until; clearInterval(pinTimer); pinTimer = setInterval(pinTick, 1000); pinTick();
+    // This device gives the code, so its library is what goes across: send it
+    // now, while the digits are typed on the other device.
+    syncPaused = false; syncNow(true);
   } catch (e) { syncErr = e.message || String(e); }
   $('syPair').disabled = false; renderSync();
 }
@@ -3761,38 +3806,45 @@ async function makePin() {
 async function usePin(raw) {
   const pin = normPin(raw);
   if (pin.length !== 6) { syncErr = 'The pairing code is six digits.'; renderSync(); return; }
+  if (syncing) return;
+  const ac = new AbortController(), sig = ac.signal;
+  pairAbort = ac;
   syncErr = ''; syncStage = 'Looking for the other device...'; syncing = true; renderSync();
   let invite = null, vid = '';
   const t0 = Date.now(), waits = [0, 4, 8, 12, 15, 15, 15, 20];
-  for (let i = 0; i < waits.length && !invite; i++) {
+  for (let i = 0; i < waits.length && !invite && !sig.aborted; i++) {
     if (waits[i]) {
       syncStage = 'Waiting for the code to arrive. This can take a minute... (' + Math.round((Date.now() - t0) / 1000) + 's)'; renderSync();
-      await new Promise(r => setTimeout(r, waits[i] * 1000));
+      await new Promise(r => { const t = setTimeout(r, waits[i] * 1000); sig.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true }); });
+      if (sig.aborted) break;
     }
     try {
       vid = vid || await pinVault(pin);
-      invite = await decJson(await pinKey(pin), await getRec('/' + vid + '/invite'));
+      invite = await decJson(await pinKey(pin), await getRec('/' + vid + '/invite', sig));
     } catch (e) {
+      if (sig.aborted) break;
       if (/No such record/i.test(e.message || '')) { syncErr = 'No device is offering that code. Check the digits, or make a new code on the other device.'; continue; }
       syncErr = /operation-specific reason|decrypt/i.test(e.message || '') ? 'That code does not match. Check the digits.' : (e.message || String(e));
       break;
     }
   }
+  if (pairAbort === ac) pairAbort = null;
   syncing = false; syncStage = '';
+  if (sig.aborted) { syncErr = ''; renderSync(); toast('Pairing stopped.'); return; }
   if (!invite) { renderSync(); return; }
   if (!invite.exp || invite.exp + 15 * 60000 < Date.now()) { syncErr = 'That code has expired. Make a new one on the other device.'; renderSync(); return; }
   syncErr = '';
   api('/' + vid + '/invite', { method: 'DELETE' }).catch(() => {});   // one shot
-  await useCode(invite.code);
-  followUp();
+  await useCode(invite.code, true);
 }
+let pairAbort = null;
 
 // Each device only sees what the other sent once the vault's list catches up,
 // which takes up to a minute, so a fresh pair syncs again a little later.
 let followTimers = [];
-function followUp() {
+function followUp(opt) {
   followTimers.forEach(clearTimeout);
-  followTimers = [30, 75, 150].map(sec => setTimeout(() => syncNow(true), sec * 1000));
+  followTimers = [30, 75, 150].map(sec => setTimeout(() => syncNow(true, opt), sec * 1000));
 }
 
 // ---- sync dialog
@@ -3801,20 +3853,30 @@ function renderSync() {
   $('syOff').hidden = on; $('syOn').hidden = !on;
   if (on) $('syCode').textContent = prettyCode(syncCode);
   const last = +store.get('synclast', '0');
-  $('syStatus').textContent = syncing ? syncStage : syncErr ? syncErr : on ? (last ? 'Last sync ' + new Date(last).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Not synced yet.') : '';
+  $('syStatus').textContent = syncing ? syncStage : syncErr ? syncErr
+    : on && syncPaused ? 'Sync is stopped. Press Sync now to start it again.'
+    : on ? (last ? 'Last sync ' + new Date(last).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Not synced yet.') : '';
   $('syStatus').className = 'hint' + (syncing ? ' shimmer' : syncErr ? ' bad' : '');
   $('syGo').disabled = syncing;
+  $('syStop').hidden = !syncing;
   const dot = $('syncDot');
-  if (dot) dot.className = 'sdot' + (syncing ? ' busy' : syncErr ? ' need' : on ? ' on' : '');
+  if (dot) dot.className = 'sdot' + (syncing ? ' busy' : syncErr ? ' need' : on && !syncPaused ? ' on' : '');
 }
 
-async function useCode(code) {
+// join: this device takes a vault another device already fills (a pairing code
+// or a recovery key). It only receives at first; what it had before stays here
+// and is not sent, and deletions it made before do not reach the vault.
+async function useCode(code, join) {
   const c = normCode(code);
   if (c.length < 16) { syncErr = 'That code looks too short. Paste the whole code.'; renderSync(); return; }
-  syncCode = c; syncKey = null; vaultId = '';
+  syncCode = c; syncKey = null; vaultId = ''; syncPaused = false;
   store.set('synccode', c); store.set('synclast', '0');
+  store.set('syncSent', '{}'); store.set('syncBig', '{}');
+  store.set('syncJoined', join ? String(Date.now()) : '0');
+  if (join) for (const t of await dbAll('tomb')) await dbDel('tomb', t.id);
   syncErr = ''; renderSync();
-  await syncNow();
+  await syncNow(false, join ? { receiveOnly: true } : null);
+  if (join) followUp({ receiveOnly: true });
 }
 
 // ---------- Lock in ----------
@@ -3892,15 +3954,17 @@ $('syPinGo').onclick = () => usePin($('syPin').value);
 $('syPin').addEventListener('keydown', e => { if (e.key === 'Enter') usePin($('syPin').value); });
 $('syClose').onclick = () => $('syncDlg').close();
 $('syNew').onclick = () => useCode(newSyncCode());
-$('syUse').onclick = () => useCode($('syIn').value);
-$('syIn').addEventListener('keydown', e => { if (e.key === 'Enter') useCode($('syIn').value); });
+$('syUse').onclick = () => useCode($('syIn').value, true);
+$('syIn').addEventListener('keydown', e => { if (e.key === 'Enter') useCode($('syIn').value, true); });
 $('syGo').onclick = () => syncNow();
+$('syStop').onclick = stopSync;
 $('syCopy').onclick = async () => {
   try { await navigator.clipboard.writeText(prettyCode(syncCode)); toast('Sync code copied.'); }
   catch (e) { toast('Copy failed. Select the code and copy it by hand.'); }
 };
 $('syOut').onclick = () => {
   if (!confirm('Stop syncing on this device? Your library stays here, and the encrypted copy stays in the vault.')) return;
+  stopSync(); syncPaused = false;
   syncCode = ''; syncKey = null; vaultId = ''; store.set('synccode', ''); store.set('synclast', '0');
   clearInterval(pinTimer); pinTimer = null; $('syPinBox').hidden = true;
   syncErr = ''; renderSync(); toast('This device no longer syncs.');
